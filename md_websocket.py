@@ -17,6 +17,11 @@ def _split_csv_values(value):
     return [item.strip() for item in str(value).split(',') if item.strip()]
 
 
+def _load_text_file(path):
+    with open(path, 'r', encoding='utf-8') as handle:
+        return handle.read()
+
+
 def _fetch_kucoin_ws_url(venue):
     if venue == 'KUCOIN_SPOT':
         bullet_url = 'https://api.kucoin.com/api/v1/bullet-public'
@@ -107,6 +112,10 @@ def get_url(venue):
         url = 'wss://test.deribit.com/ws/api/v2' # success
     elif venue == 'POLYMARKET':
         url = 'wss://ws-subscriptions-clob.polymarket.com/ws/market'
+    elif venue == 'KALSHI':
+        url = 'wss://external-api-ws.kalshi.com/trade-api/ws/v2'
+    elif venue == 'KALSHI_DEMO':
+        url = 'wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2'
     return url
 
 
@@ -149,7 +158,7 @@ def _coinbase_auth_fields():
 
 def _load_coinbase_jwt_key(key_file):
     if key_file:
-        values = [line.strip() for line in open(key_file) if line.strip()]
+        values = [line.strip() for line in _load_text_file(key_file).splitlines() if line.strip()]
         if len(values) != 2:
             raise RuntimeError(f"Expected api key name and EC private key in {key_file}")
         return values[0], values[1].replace('\\n', '\n')
@@ -234,6 +243,66 @@ def _coinbase_jwt(key_file=None):
     return signing_input.decode('ascii') + '.' + _base64url(signature)
 
 
+def _load_kalshi_credentials(key_file):
+    if key_file:
+        api_key = os.environ.get('KALSHI_API_KEY')
+        if not api_key:
+            raise RuntimeError('Missing KALSHI_API_KEY env var for Kalshi WebSocket authentication')
+        return api_key, _load_text_file(key_file)
+
+    api_key = os.environ.get('KALSHI_API_KEY')
+    private_key = os.environ.get('KALSHI_PRIVATE_KEY')
+    missing = [
+        name for name, value in [
+            ('KALSHI_API_KEY', api_key),
+            ('KALSHI_PRIVATE_KEY', private_key),
+        ] if not value
+    ]
+    if missing:
+        raise RuntimeError(f"Missing Kalshi credential env vars: {', '.join(missing)}")
+    return api_key, private_key.replace('\\n', '\n')
+
+
+def _openssl_rsapss_sha256_sign(signing_input, private_key):
+    with tempfile.NamedTemporaryFile('w', delete=False) as key_file:
+        key_file.write(private_key)
+        key_path = key_file.name
+    try:
+        proc = subprocess.run(
+            [
+                'openssl', 'dgst', '-sha256',
+                '-sigopt', 'rsa_padding_mode:pss',
+                '-sigopt', 'rsa_pss_saltlen:digest',
+                '-sigopt', 'rsa_mgf1_md:sha256',
+                '-sign', key_path,
+            ],
+            input=signing_input,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+    finally:
+        try:
+            os.unlink(key_path)
+        except OSError:
+            pass
+    return base64.b64encode(proc.stdout).decode('ascii')
+
+
+def _kalshi_headers(key_file=None):
+    api_key, private_key = _load_kalshi_credentials(key_file)
+    timestamp = str(int(time.time() * 1000))
+    signature = _openssl_rsapss_sha256_sign(
+        (timestamp + 'GET' + '/trade-api/ws/v2').encode('utf-8'),
+        private_key,
+    )
+    return {
+        'KALSHI-ACCESS-KEY': api_key,
+        'KALSHI-ACCESS-SIGNATURE': signature,
+        'KALSHI-ACCESS-TIMESTAMP': timestamp,
+    }
+
+
 def _coinbase_exchange_message(product, channels, auth, auth_mode, key_file):
     msg = {
         "type": "subscribe",
@@ -274,6 +343,27 @@ def _polymarket_message(product):
         "assets_ids": asset_ids,
         "type": "market",
         "custom_feature_enabled": True,
+    }
+
+
+def _kalshi_message(product, channel):
+    market_tickers = _split_csv_values(product)
+    if not market_tickers or market_tickers == ['BTC-USD']:
+        raise RuntimeError(
+            'KALSHI requires --product set to one or more market tickers '
+            '(comma-separated for multiple markets).'
+        )
+
+    params = {
+        "channels": [channel],
+    }
+    if market_tickers != ['ALL']:
+        params["market_tickers"] = market_tickers
+
+    return {
+        "id": 1,
+        "cmd": "subscribe",
+        "params": params,
     }
 
 
@@ -424,7 +514,15 @@ def get_message(venue, product='BTC-USD', channel='ticker', auth=False, auth_mod
         }
     elif venue == 'POLYMARKET':
         msg = _polymarket_message(product)
+    elif venue == 'KALSHI':
+        msg = _kalshi_message(product, channel)
     return msg
+
+
+def get_headers(venue, kalshi_key_file=''):
+    if venue in {'KALSHI', 'KALSHI_DEMO'}:
+        return [f'{key}: {value}' for key, value in _kalshi_headers(kalshi_key_file).items()]
+    return None
 
 
 def on_message(ws, message):
@@ -490,16 +588,19 @@ if __name__ == "__main__":
     parser.add_argument('--auth', action='store_true')
     parser.add_argument('--auth-mode', choices=['hmac', 'jwt'], default='hmac')
     parser.add_argument('--coinbase-key-file', type=str, default='')
+    parser.add_argument('--kalshi-key-file', type=str, default='')
     parser.add_argument('--timeout-sec', type=float, default=5.0)
     parser.add_argument('--trace', action='store_true')
     a = parser.parse_args()
 
     url = get_url(a.venue)
     msg = get_message(a.venue, a.product, a.channel, a.auth, a.auth_mode, a.coinbase_key_file)
+    headers = get_headers(a.venue, a.kalshi_key_file)
     on_open_callable = OnOpen(msg)
 
     websocket.enableTrace(a.trace)
     ws = websocket.WebSocketApp(url,
+                                header=headers,
                                 on_message=on_message,
                                 on_error=on_error,
                                 on_close=on_close,

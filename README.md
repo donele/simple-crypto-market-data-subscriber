@@ -68,6 +68,7 @@ The script contains venue mappings in code. For reliable end-to-end behavior
 - `DERIBIT`
 - `DERIBIT_TESTNET`
 - `POLYMARKET`
+- `KALSHI`
 
 Venue strings that currently have URL mapping but no dedicated subscription
 payload in `get_message(...)`:
@@ -92,6 +93,7 @@ python md_websocket.py -v BITGET_SPOT
 python md_websocket.py -v KUCOIN_SPOT
 python md_websocket.py -v DERIBIT
 python md_websocket.py -v POLYMARKET --product 21742633143463906290569050155826241533067272736897614950488156847949938836455
+python md_websocket.py -v KALSHI --product KXBTC-25MAY16-B95000 --channel ticker --timeout-sec 0
 ```
 
 ## Output behavior
@@ -110,6 +112,13 @@ python md_websocket.py -v POLYMARKET --product 217426331434639062905690501558262
 - `POLYMARKET` uses the public market WebSocket and requires one or more asset
   IDs in `--product` (comma-separated for multiple assets), not a symbol like
   `BTC-USD`.
+- `KALSHI` WebSocket market data requires authenticated connection headers even
+  for public channels like `ticker` and `trade`.
+- For `KALSHI`, set `KALSHI_API_KEY` and either `KALSHI_PRIVATE_KEY` (PEM
+  content, `\n`-escaped if stored in one env var) or `--kalshi-key-file` (path
+  to the PEM private key file). Pass Kalshi market tickers in `--product`
+  (comma-separated for multiple markets). Use `--product ALL` to subscribe to
+  all markets for channels that permit it.
 - `websocket.enableTrace(True)` is enabled, so low-level WebSocket logs are printed.
 - Venue strings are case-sensitive.
 
